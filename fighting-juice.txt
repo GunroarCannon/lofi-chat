@@ -1,0 +1,471 @@
+FIGHTING JUICE: the rules and tools behind [my other game]
+==========================================================
+
+Collected from: memory notes (feedback-*, project-*), docs/design/00-15, docs/progress.md,
+.agents/skills/fight-choreography/SKILL.md, package.json, tools/pipeline/build.sh.
+Where a rule is the owner's own taste, it says so. Where a rule came from an AI-written
+summary that was never checked, it says so too.
+
+
+PART 1. CORE DESIGN PILLARS (docs/design/00-overview.md)
+---------------------------------------------------------
+1. Combos are the heart. Finding them, getting them consistent, learning how to set them up.
+2. Easy to start, deep to master. One special button; motions add moves, not a wall.
+3. Looks like an anime fighter. Cel-shaded 3D, cinematic supers.
+4. Loads fast. It is a web game.
+
+Reference targets: Guilty Gear (cel look, supers) and Street Fighter V (HUD clarity, hit feedback).
+Opponents: local versus + CPU. Logic is deterministic so rollback online can be added later.
+Renderer: Three.js, 3D models on a 2D fighting plane, 3D backgrounds.
+
+
+PART 2. CONTROLS (docs/design/01-controls.md, feedback-pc-controls)
+-------------------------------------------------------------------
+- Keyboard first. NO quarter-circle motions on PC. Every command is taps plus a button
+  (forward, forward, L; down, down, K; up, K, K). Owner's words (14 Dec 2026).
+- Every new special, super or assist gets a tap command.
+- One special button (L) with four directions: L, forward+L, back+L, down+L.
+- Light / Heavy / Special = J / K / L. Jump = W or Space (tap = short hop). MAX = I.
+- Walk/crouch A D S. Throw U or J+K.
+- Forward, forward = dash. Even a tap carries 13 frames at dash speed, then becomes a run while held.
+- Back, back = hop back. Block = hold away; down-away blocks lows.
+- Air dive = down + K. Running tackle = run + K.
+- Super = L + K (2 bars). MAX mode = 2 bars.
+- Peter Pan can hold up while falling to float.
+- Commands tune inputs, not frame perfect: inputs buffer 3 to 5 frames, including during hitstop.
+
+
+PART 3. COMBAT RULES (docs/design/02-combat.md, 08-animation-and-hits.md)
+---------------------------------------------------------------------------
+Combo routes
+- Basic chain: L > L > H, then cancel into special, then cancel into super.
+- Crouch H launches. Launched opponents can be juggled.
+- Jump-in H into a ground chain is the "bread and butter".
+
+Meter
+- 3 bars. Gain on hitting, being hit, and blocking.
+- EX special costs 1 bar. Super costs 2 bars. Ultra costs 3 bars.
+
+MAX mode (Alpha 3 custom combo + KOF MAX)
+- Costs 2 bars, lasts about 300 frames (5 seconds).
+- Any normal or special cancels into any other on hit or block.
+- Supers can end it, spending the remaining timer.
+- Extra damage scaling while active, so it is for creativity, not one-touch kills.
+
+Stopping infinites (the anti-infinite rules, all of them)
+- Damage scaling: -10% per hit after the 2nd, floor 20%.
+- Juggle budget: each air hit spends from a budget of 10.
+- Hitstun shrinks as a combo gets longer.
+- A given move can launch or wall-bounce only once per combo.
+
+Frame data template (60 FPS)
+| Move type  | Startup | Active | Recovery | On block         |
+| L          | 4-6     | 2-3    | 8-10     | +1 to +2         |
+| H          | 10-14   | 4      | 18-22    | -4 to -6         |
+| Special    | 12-18   | varies | 20-30    | punishable unless spaced |
+| Anti-air   | 4-6     | 6      | 28+      | very punishable (upper body invulnerable) |
+| Super      | 1 freeze + 5 | varies | 35+ | very punishable  |
+- Every move has startup, active and recovery, a distinct WHIFF and BLOCK look and sound,
+  and every hit needs a victim reaction plus a return to idle.
+
+Boxes (per move, per frame)
+- Hitbox: attacks, live only on active frames.
+- Hurtbox: moves with the pose; reaching limbs extend it (whiff punish), low hops shrink it.
+- Pushbox: stops fighters overlapping and drives corner pressure.
+- Both hitboxes connecting on one frame = a TRADE.
+- Boxes are integer 2D rectangles stored in the sim. Never read live from bones (float maths breaks rollback).
+  A build tool may BAKE boxes from bone positions, then a human checks them.
+
+Attacks carry data, victims share reactions
+- An attack defines damage, hitstun, blockstun, hitstop, pushback, launch velocity and height
+  (high / mid / low / overhead). The defender picks a standard state, so any move works on any fighter.
+- Shared reaction set every fighter needs: idle, walk, crouch, run, short hop, jump, backdash;
+  block standing / crouching / air; light and heavy hit (high and low); air juggle; soft and hard
+  knockdown; wall bounce; ground bounce; get up; grabbed; lifted; slammed; KO; win pose.
+- One state at a time per fighter, with frame-based transitions.
+- Hitstun length comes from data. The clip is stretched, or holds its peak recoil, to end exactly
+  when control returns.
+- Cancel windows are frame ranges in move data.
+- Launches and juggles use fixed velocity and gravity. No physics engine.
+- Throws: the victim's pelvis follows a socket on the attacker. Victims use generic grabbed/slammed clips.
+
+Feel
+- Hitstop 8 frames (light) to 14 (heavy).
+- Smears and held key poses over smooth in-betweens.
+
+
+PART 4. SIM AND TECH RULES (docs/design/04-tech.md)
+---------------------------------------------------
+Two layers that never mix
+- SIM (src/sim): pure game logic at fixed 60 FPS. No Three.js, no DOM, no Date, no Math.random.
+- VIEW (src/view): reads sim state and draws it. Any refresh rate.
+- Never put floats, camera maths or Three.js into sim.
+
+Determinism (needed for rollback)
+- Positions, velocities and damage are INTEGERS. 1000 units = 1 metre.
+- No Math.sin / cos / pow in sim. Use lookup tables (results differ between browsers).
+- Random numbers come from a seed stored in the state.
+- State is small plain data: save(), load(), step(state, inputs).
+- Animation follows the sim frame. Animation length never decides gameplay.
+- Tests: replay the same inputs twice and compare state hashes; also save, run 8 frames, load, rerun.
+
+Loading budget (compressed)
+| Code + menu        | under 2 MB  |
+| Each fighter (model + animations) | under 3 MB |
+| Each stage         | under 3 MB  |
+- Load only the two chosen fighters and one stage (lazy fighter loading).
+- GLB with meshopt. KTX2 textures at 1024 px. About 15-25k triangles per fighter.
+- Precompile shaders on the loading screen (renderer.compileAsync).
+- Cap particles. Bake stage lighting.
+- Service worker caches the built game only (public/sw.js).
+
+Shipping rules
+- Never ship references/. It is in .gitignore, .vercelignore and .dockerignore.
+- The build may only copy from public/ and src/.
+- If zipped for upload, zip dist/ only.
+
+
+PART 5. PRESENTATION AND "JUICE" (docs/design/05-presentation.md, progress.md)
+-----------------------------------------------------------------------------
+- Toon ramp shading + outline (inverted hull). Rim light per stage.
+- Camera: side view that zooms with distance. Cuts to a cinematic angle only on supers and KO.
+- Super: screen freeze, portrait flash, background darkens.
+- Counter hit: bigger hitstop, callout, slight zoom.
+- HUD: two health bars with trailing damage, timer, 3-bar meter, combo counter with damage.
+- Round intro lines, win poses, storybook page-turn transitions between screens.
+- Every effect must stay readable: the two fighters are ALWAYS the clearest thing on screen.
+- Layered hit sparks. A shield and chime for blocks. Curved smear trails. One aura colour per fighter.
+- Paint-stroke hits (src/view/stroke.ts): a tapered ribbon on a curve, drawn along its path by a shader
+  (bristle streaks, dry frayed end), wiped from the tail. Heavy hits get one swipe; supers and KOs a crossing pair.
+- Round clock: slanted plate, big two-digit number that punches each second, draining bar,
+  red alarm for the last ten seconds.
+- Announcer words ("ROUND 1", "K.O.") get a roller swipe painted behind them.
+- Fists and feet swell at run time (BIG in src/view/fight.ts).
+- Hair, chest, hood, chain and skirt use spring bones at run time, never baked.
+- Character select fits all cards; unfinished fighters are locked.
+- Stages in 3D (Grandma's cottage, Beanstalk top, Mirror hall).
+
+Motion rules set by the owner (17 Dec 2026)
+- Nothing blinks out. Cameos and cut-outs pop in with a small overshoot and shrink or fade (ease-in)
+  if they leave before a cut. Particles fade over their life.
+- No linear playheads on mocap. A clip carries its own slow-in/slow-out. Clip frames play at an
+  even pace; only positions and the camera ease. Easing the playhead stalled flips at every cut.
+- Spins never stop dead mid-turn. Script time is fractional (a 270-frame script in a 330-frame hold
+  used to repeat a frame every ~6 frames, a visible hitch).
+- A hit stop freezes on the blow, then lets go like a spring (slow first, full pace by the end of the shot).
+- Combo pieces of one clip must meet frame for frame (no skipped frames).
+- Complicated, multi-part moves are wanted (backflip to uppercut, knee jabs to uppercut, hurricane kick).
+
+
+PART 6. ANIMATION RULES (docs/design/08, 11, 13; feedback-character-animation, feedback-animation-mix)
+----------------------------------------------------------------------------------------------------
+Core split
+- MIXAMO gives the rig, walks, runs, standing about, and multi-part combat clips.
+- OWN pose clips (tools/pipeline/clips/_own.py, _perform.py) replace strikes, specials, calls,
+  dives and knockouts. Specials are pushed hard: deep squash and stretch, full spins,
+  weapons and fists growing out of frame.
+- Each fighter is a MIX: Mixamo locomotion; own or edited attacks, taunts and personality moments.
+  Decide per move: own/edited or Mixamo.
+- The replaced Mixamo take stays in the viewer as slot~mixamo.
+
+Character rule (owner, 13 Dec 2026)
+- Every fighter gets its OWN animations, IDLE INCLUDED. Exaggerated, with personality
+  (Snow White has a sassy walk). Facial expression is chosen independently of body motion.
+- Fingers and face are separate layers.
+
+Matching animation to frames
+- Stepped keys and hard pose snaps on startup and active frames. No floaty easing on strikes.
+- Keyframe ease vocabulary in _own.py: "out" reaches the wind-up peak, "snap" lands on startup+1
+  (first active frame), hold or follow through across active, "back" recovers.
+- Never let a strike ease smoothly across contact.
+
+Character-specific fixes that became rules
+- Snow White's feet are levelled (FLAT in her clip file) so she walks in flat boots, not heels.
+  Also face_closed.py cuts her mouth open and adds eyelids as skin that slides over the eye.
+  paint.py warms chalk-white skin.
+- Peter Pan never stands: hover() in pan-mixamo.py lifts and tilts every clip, legs crossed when idle.
+  Eight short, stiff hair chains.
+- Papa Bear's gallop and Baby Bear's curl are posed in code (bones aimed each frame), so no animation files.
+- Shared humanoid skeleton and reaction library, retargeted by size (Red, Snow White, Goldilocks, Pan,
+  Jack, Pinocchio, Sleeping Beauty). Wolf and Duckling need their own reaction clips (different legs,
+  wings, tails).
+- Heavy weapons (spoon, gauntlets): backswing anticipation, planted support foot, torso twist,
+  visible recovery drag. Aerial fighters use banking arcs (arc, spin), not planted footsteps.
+- Drowsy characters: relaxed or drooping poses that snap suddenly on active frames.
+
+Mixamo routine (owner's flow, feedback-mixamo-routine)
+1. The owner signs in to Mixamo personally, in the window that tools/mixamo/mixamo.mjs start opens.
+2. The agent slims the model, uploads it and places the markers.
+3. The agent asks the owner to check the marker placement.
+4. The owner sets Character Arm-Space; the agent reads the number. Do not pick it for them.
+   (Recorded values: Pan 55, Red Hood 65, Wolf/Pinocchio/Santa 71, Jack 68,
+   Duckling set to 100 and used 150. Goldilocks and Snow White values are not recorded in the notes.)
+5. Download MANY candidates, including unlikely ones (golf or baseball swings, dances for wins).
+   "If it fits it fits." Show the list as a table opened in Notepad. The owner makes the taste calls.
+6. When done, run mixamo.mjs close (deletes the signed-in profile).
+- Mixamo's character file and motion files rest in different poses. cast_pack.py re-expresses each
+  motion's keys on the character's rest pose. Do NOT re-bake the skin to fix this (it stretched Santa's singlet).
+- Mixamo's API accepts arm space above the slider's 100 (the Duckling used 150).
+
+Own-data rule
+- Motion sources in docs are ideas, not installed. Licence check before using any of them.
+  Non-commercial sources (e.g. the Bandai Namco motion dataset) are reference-only: never ship or retarget them.
+
+
+PART 7. CHOREOGRAPHY RULES FOR SUPERS, ULTRAS AND CUTSCENES
+(docs/design/13, .agents/skills/fight-choreography/SKILL.md)
+----------------------------------------------------------------------------------------
+Plan order (never write a whole scene in one prompt)
+1. Plan the action: fighters, props, objective, distance, meter, obstacles.
+2. Connect the exchanges: Attack -> Response -> Opening -> Counter -> Recovery.
+3. Design the camera SEPARATELY (eye/eye2, look/look2, fov, roll, track, ease).
+
+Durations at 60 FPS
+- 2-bar super: 270 frames (4.5 s). 3-bar ultra: 480 frames (8 s). Story intro: 600+ frames.
+
+Coordinate system (src/view/cinema.ts)
+- x = metres toward the opponent from where the attacker stood (+x toward victim, -x behind attacker).
+  Director mirrors by this.facing.
+- y = metres up (0 = floor). Director clamps eye[1] >= 0.9 so no up-skirt angles.
+- z = metres toward camera (+z foreground, -z background).
+
+Golden rule: each shot's ending state is the next shot's starting state
+- Check at / to positions, y height, yaw / turn facing, clip frame f range, face morphs, paint,
+  prop visibility. No teleports, hand swaps or pose resets between shots.
+- A clip's frame should continue from the last shot's end frame (e.g. [4,14] then [14,30]), not restart at 0.
+
+Axis and 180-degree rule
+- Attacker on the left (x <= 0.6), victim on the right (x >= 0.9), unless a cross-over dash or orbit is choreographed.
+- No shot puts the camera behind the fighters (checked across every script).
+
+Beat structure of a strike
+- Anticipation (wind-up, squash < 1, planted foot) -> stepped snap active (startup+1) ->
+  hit-stop freeze with a high-contrast impact frame (sky 'white', dark silhouette, sparks, shake) ->
+  reaction (hit, hitHeavy, airHit, down, with matching face hurt) -> follow-through and guard reset (dust, ring, stance).
+
+Gameplay exchange chain
+- Attack (startup -> active) -> response (block / counter / whiff / hit) -> opening (frame advantage)
+  -> counter or cancel (L > L > H > special > super) -> recovery.
+
+Audio separation
+- Music is mixed separately; never baked into motion.
+- Discrete SFX cues only on exact contact frames: 'swing' | 'hit' | 'block' | 'big' | 'heavy' | 'super'.
+
+Verify before saying done
+- npm run build (tsc --noEmit + vite build), npm test (vitest run).
+- Render stills at wind-up, contact, hit-stop and recovery. Check foot slide, axis flips, clipping, continuity.
+  Tools: tools/pipeline/render.py, dev/viewer.html, dev/cutscenes.html via window.cutscene.at(t).
+
+Prompt rules for AI-written choreography (docs/design/13, section 4)
+- Describe physical mechanics, contact points and camera motion per numbered shot window.
+- No negative-prompt fluff ("no blur, no extra limbs"). State what IS wanted.
+- No unrequested VFX in the prompt.
+
+AI image/video rules (for covers, trailers, any AI-aided shot; from an AI summary, unverified)
+- Lock a character sheet (front, side, three-quarter, back) and attach it to every call.
+- Same start and end pose for any loop. Chain last frame to next first frame.
+- Generate a fixed side view first for weight transfer. Skip blurry impact frames.
+- Pose reference beats text: feed a screenshot of our own 3D fighters, not a description.
+- Keep sound off during generation; add hit-stop, whooshes and impacts in the editor.
+
+
+PART 8. CHARACTER AND CAST NOTES (docs/design/03, 10, 12, 14, 15; project-final-cast)
+-------------------------------------------------------------------------------------
+Final cast (owner, 18 Dec 2026): Goldilocks, Snow White, Red Riding Hood, Peter Pan, Sleeping Beauty
+(the five playable fighters), plus Big Bad Wolf, Pinocchio, Roughneck Santa, Jack, Ugly Duckling.
+Goldilocks' bears and the Hunter are assists. Papa and Mama Bear may become playable later.
+
+Signature props and bodies (Cinema notes)
+- Goldilocks: giant spoon, bouncy skirt, bear cameos. Strong at the spoon sweet spot (850-1150 mm).
+- Snow White: giant gauntlets, poisoned apple, glass coffin, dwarf cameos. Heavy grabber, slow startup, huge hitstop.
+- Peter Pan: never touches ground, dagger swoops, pixie, aerial dives.
+- Red Riding Hood: close-range brawler, hood and cloak, wolf cut-outs, Hunter cameo.
+- Sleeping Beauty: hair and pillow springs, lolling head, pillow cameos, sleep-sway into snap strikes.
+- Pinocchio: detachable limbs, extending nose. Nose rule: the nose's head world scale is negative,
+  fixed with Math.abs in fighter.ts (the "giant foot" bug was this).
+- Jack: beanstalk and giant summons. Build with --free-arms --brown-cloth (Meshy fused the arms to the ribs).
+- Ugly Duckling: winged aerial bruiser. Build with --free-feathers so wings fan open. Moves big and open.
+- Big Bad Wolf: huge normals, huff-and-puff pushback. Idle hunched, arms down, breathing.
+- Roughneck Santa: personality from dances and poses (twerk, can-can, flexing) in taunts and wins.
+  Six silly idles, ten silly victory dances.
+
+Helpers (docs/design/10)
+- One helper per fighter at a time. Deterministic sim objects, like the apple.
+- Code: src/sim/assists.ts (where and when they hit), src/view/helpers.ts (how they look).
+
+Story mode (docs/design/15; design only)
+- One chapter per fighter, one fight each, one book. Chapter cards are rhymed couplets, four lines,
+  dry narrator voice, one joke at most, never name the move list.
+- The last chapter unlocks the dark fighter.
+
+Malfunction KO idea (docs/design/14, Pinocchio)
+- About one KO in three: a drunk-walk stagger, then the fall, so it stays a surprise.
+
+
+PART 9. VOICE AND AUDIO RULES (docs/design/12-voice-guide.md)
+--------------------------------------------------------------
+Tool: ElevenLabs. Eleven v3 (or Multilingual v2 for strong accents) for dialogue; Sound Effects for creature vocals.
+Generate and ship audio files AHEAD of time (the jam requires shipped files, no live API).
+Per character: intro, 2-3 taunts, special callouts, super and ultra callouts, grunts
+(light, heavy, hurt, guard, KO), win pose line.
+
+Settings by character type
+- Expressive / fluid (Wolf, Goldilocks, Peter Pan): stability 0.35-0.50, style 0.40-0.65.
+- Calm / controlled (Snow White, Red Riding Hood): stability 0.55-0.70, style 0.20-0.35.
+- Flat / monotone (Pinocchio, Jack): stability 0.85-0.95, style 0.00-0.10.
+
+Writing rules
+- "..." for drowsiness or pauses. "—" for sudden cutoffs. "!" for sharp bursts.
+- Combat callouts UNDER 1.2 seconds, so they never bleed past move recovery.
+- Generate 3-4 takes per grunt; pick the punchiest.
+- Event-triggered comedy lines: round start, landing a special, blocking, low HP, match win.
+- Keep voice callouts out of the sim. Trigger via cues.
+
+
+PART 10. ART AND UI RULES (feedback-ui-style, docs/design/05, progress.md)
+--------------------------------------------------------------------------
+- The owner judged the storybook UI ugly (gradients, gold double borders, round cameo portraits,
+  rounded corners, drop shadows). Do NOT use those styles.
+- Target look: flat parchment, bold sharp shapes, slanted name plates, chains and jagged ornaments,
+  huge lettering across the screen (Guilty Gear HUD, team and COUNTER screens).
+- The owner said leave UI work alone until asked (14 Dec 2026).
+- Look: storybook defaced with spray paint.
+- No 2D art drawn from canvas shapes for the book. Cut-outs come from tools/art/ or public-domain sources.
+  Painted cut-outs and skies are generated in code (src/view/painted.ts). A picture the owner made in
+  public/art/mine always wins where one is asked for.
+- The book cover takes no generated art (owner, 14 Dec 2026).
+- Lettering goes through roles in src/view/fonts.ts. Font licences in public/fonts/.
+  Licence exclusions: Vinque Antique (desktop only) and F'Donkulous (no redistribution).
+- Pre-rendered art: line-up, shadows, strips, versus, book plates, loading screens.
+
+
+PART 11. COVERS AND KEY ART (project-new-cast-and-covers, 18 Dec 2026)
+---------------------------------------------------------------------
+What the owner asked covers to be
+- Bold camera angles, people clumped and overlapping, worm's-eye or low views, hidden faces,
+  minimal flat-colour posters all welcome.
+- Titles in the main menu's two fonts.
+- Effects borrowed from the game's own (public/vfx, ink.ts), not drawn lines.
+- A "redo" means new poses and scenes, not a camera nudge.
+- Open finished pictures as they are made, without waiting.
+- Stage by screen position (put). Draft first. Check every sheet by eye.
+- Charge set (03, 20-22): all ten fighters, all facing right, in true profile and mid-attack. Never idle.
+  Same outline colour for everyone (even: true). Peter Pan's kicking pose is the one chosen.
+- Keep every variation AND every comparison sheet in launch/covers/all. Never overwrite:
+  add an alternative as a new cover beside the old one. "Remove" means delete for good, and the owner decides.
+- Nobody appears twice in a Fairest. The Wolf is behind Red. Red is further RIGHT.
+- Clothes added to a character must not clip. Sleeping Beauty's arms-up stretch is disliked.
+- Sleeping Beauty's hand never goes through her pillow (pillow in Pose).
+- Red's red streak stays red in every style.
+- Headless Chromium returns blank canvases when memory runs out. Load a fresh page per cover.
+- C: drive can hit 0 MB; the owner clears space. Ask before deleting old files.
+
+
+PART 12. WORKFLOW AND PROCESS RULES (feedback-browser-runs, project-*, docs)
+-----------------------------------------------------------------------------
+- Run at most ONE headless browser at a time. Close it after each capture. Verify none is left over.
+- Stop only processes you started (Vite on 5191, your own scripts). Never the owner's Chrome.
+- Do NOT edit source, CSS or index.html during a browser run: Vite HMR reloads the page and kills it.
+- Use localhost, not 127.0.0.1 (Vite listens on ::1).
+- Shell calls time out at 120 s. Long runs go in the background.
+- Save progress and design decisions into docs/ as work goes (docs/progress.md, docs/design/).
+- Design decisions live in docs/design/ (00-overview.md first). Move names and numbers are drafts.
+- Keep per-character animation ideas in docs/design/14-cast-animation-notes.md.
+- Keep other games and older projects' names OUT of repo code, comments and commits.
+- Work repo: [my other game]. Commit there. Push only when told.
+  The two histories have no common ancestor: never merge local main across.
+- Do NOT push or upload to OpenGame. Do not sign in to services or use stored credentials without asking.
+ 
+- Nothing committed or pushed on purpose during the jam round.
+- Jam rules (docs/design/09-jam.md, OpenGame Game Jam #1, entries close 18 Dec 2026 11:59 pm PT):
+  - Made during the jam; complete game, not a demo.
+  - Runs in a desktop browser from static files, index.html at root.
+  - Fully playable with mouse and keyboard. Gamepad optional. Menus clickable.
+  - Responds to window resizing. Draws a first frame without a server.
+  - No account, no email, no ads, no tracking, no payments, no crypto.
+  - Ship only owned or licensed assets. Never put API keys in the build.
+  - Judged equally on creativity, depth, fun, performance, visual fidelity.
+  - Judges play alone: CPU opponent, arcade ladder and tutorial matter.
+- Build order that worked: sim core + placeholder fighters; MAX mode, CPU, menus, round flow;
+  second fighter with real models; more fighters only when finished; sound, presentation, load budget, playtest.
+  "A polished smaller roster beats nine half-finished fighters."
+- Locked roster slots are cut before submission.
+- Round 3 rule: a second agent owned supers and ultras (supers.ts, ultra code in scripts.ts).
+  Do not touch another owner's files from your own thread.
+- Known unverified items stay listed in docs/progress.md, not claimed as done.
+
+
+PART 13. TOOLS USED (what is actually in the repo)
+---------------------------------------------------
+Game engine and code
+- TypeScript (tsc --noEmit as a type gate).
+- Three.js 0.187 (rendering, GLB loading, shaders).
+- Vite 8 (dev server on port 5191; production build).
+- Vitest 5 (sim determinism and move tests; scripts.test.ts, game.test.ts).
+- @gltf-transform/cli: resample, prune, meshopt compression of fighter GLBs (npx gltf-transform).
+- Node scripts in tools/pipeline/*.mjs: swap_body, swap_texture, guesthair, dancers, props_optimize.
+- Service worker public/sw.js (built game only).
+
+Character pipeline
+- Meshy: text or image to 3D (meshy-t2.5 for characters, meshy-smart-topology-latest for indie
+  game assets, meshy-n1 texture, rigging). Used for all fighters and assists. Jack from a drawing;
+  the Duckling was the owner's own download.
+- Blender 4.5 (headless, -b --factory-startup) running Python scripts: prepare.py (slim),
+  rig.py, face.py, anim.py, pack. Path set via BLENDER env var.
+- Blender Python helpers: face_closed.py, paint.py, hair.py, pillow.py, twist.py,
+  declip.py, drawn_face.py, mixamo_rig.py, export_mixamo.py, poses.py, validate_clips.py.
+- tools/pipeline/build.sh and cast_build.sh: one command per fighter. "<name>-mixamo" builds from the base rig plus Mixamo motions.
+- tools/pipeline/cast_pack.py: re-expresses Mixamo keys on the character's rest pose.
+- tools/pipeline/check.sh: runs poses.py and counts STRETCH edge warnings.
+- tools/pipeline/render.py, grid.py, inspect_glb.py: stills and checks.
+
+Animation sources
+- Mixamo, driven by tools/mixamo/mixamo.mjs (start, upload, mark, download, close). The owner signs in.
+  Per-fighter candidate lists in tools/mixamo/<name>.json.
+- Own hand-keyed clips: tools/pipeline/clips/_own.py, _perform.py, _mixamo.py, fighters/*.py, <name>-mixamo.py.
+- Helpers: _helpers.py (K(frame, ease, **pose)).
+
+Audio
+- ElevenLabs: voices (Eleven v3, Multilingual v2), Sound Effects for creatures. Pre-rendered and shipped.
+
+Covers and launch art
+- tools/launch/covers2.py (cover modes), capture_covers.py, compose_cover_text.py, gather.py
+  (hard links into launch/covers/all), brushes.py (brush PNGs into dev/brush/), montage.py,
+  style_sheets.py, pose_lab.py, shot_cast.py, shot_prop.py, shot_stage.py.
+- Covers rendered through src/view/dev/{covers,coverkit,coverfx}.ts and dev/covers.html.
+- tools/art/generate.py and key.py: image helpers.
+- tools/faces/*: face plate, own faces, rig, trim.
+
+Dev viewers (open in browser)
+- dev/viewer.html (animation viewer), dev/cast.html (browse cast GLBs), dev/cutscenes.html
+  (window.cutscene.at(t)), dev/lab.html (UI and font lab), dev/covers.html.
+
+Verification
+- npm run build; npm test; npm run dev.
+- Headless Chromium for captures. On this Windows laptop: no NVIDIA GPU, so GL=swiftshader is slower
+  but works. Check stills before full renders.
+- Stills and contact sheets: tools/pipeline/grid.py, faces_render.py, landmarks_render.py.
+
+Considered but NOT installed or used (do not assume they are part of the build)
+- Cascadeur (free tier, AutoPhysics), Action Forge, Quaternius CC0 library, Rokoko and Krikey packs,
+  KinemIQ, Uthana MCP, Bandai Namco motion dataset (non-commercial: reference only, never ship),
+  mixamo-llm-mocap (needs an 8 GB NVIDIA GPU; skipped).
+- Blender MCP timed out on connect in one session; Blender was driven by scripts instead.
+- Free-tier downloads: check the plan limit before each Meshy download.
+
+
+PART 14. QUICK CHECKLIST BEFORE CALLING A MOVE DONE
+----------------------------------------------------
+[ ] Command is taps plus a button (no quarter circles).
+[ ] Startup, active and recovery are set; whiff and block look and sound are distinct.
+[ ] Hitbox, hurtbox and pushbox baked per frame; trades handled.
+[ ] Damage, hitstun, blockstun, hitstop, pushback and launch are data, not animation length.
+[ ] Anti-infinite rules applied: scaling, juggle budget, launch-once, hitstun shrink.
+[ ] Integer maths only in sim; no trig; seed for randomness; save/load round trip passes.
+[ ] Own strike clip uses stepped keys (out, snap, back). No easing across contact.
+[ ] Spins and holds do not stop dead; no skipped frames in combo pieces.
+[ ] Shot N end state equals Shot N+1 start state; attacker left, victim right; camera never behind.
+[ ] Voice callout under 1.2 s; SFX cues on contact frames only.
+[ ] Both fighters stay the clearest thing on screen.
+[ ] npm run build and npm test pass. Stills checked at wind-up, contact, hit-stop and recovery.
+[ ] Nothing from references/ shipped. No OpenGame upload or push without the owner saying so.

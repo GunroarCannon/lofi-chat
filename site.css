@@ -149,3 +149,6 @@ code{font:400 .8em ui-monospace,Consolas,monospace;background:#17223d;padding:2p
  .sub{min-height:0;padding-top:min(94vw,400px);padding-bottom:76px}.sub .him{height:min(78vw,330px);top:44px}.sub::before{width:min(66vw,290px);top:52px}
  .mine,.mine.n1{max-width:calc(100% - 78px)}
 }
+.b a{color:#1c5196;font-weight:700;text-decoration-thickness:3px;text-underline-offset:4px}.b a:hover{color:var(--red)}
+.go+.go{margin-left:14px}.go.alt{background:var(--ink);color:#fff}
+@media(max-width:900px){.go+.go{margin-left:0;margin-top:12px}}
